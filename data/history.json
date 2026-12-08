@@ -3065,7 +3065,33 @@
           "collectors": 1
         }
       ]
+    },
+    {
+      "timestamp": "2026-12-08T06:06:05.934Z",
+      "bots": [
+        {
+          "cid": "arVXp",
+          "name": "Older brother",
+          "url": "https://www.polybuzz.ai/character/profile/older-brother-arVXp?pre_source=1",
+          "messages": 5781,
+          "collectors": 2
+        },
+        {
+          "cid": "asP7e",
+          "name": "Daddy",
+          "url": "https://www.polybuzz.ai/character/profile/daddy-asP7e?pre_source=1",
+          "messages": 333,
+          "collectors": 1
+        },
+        {
+          "cid": "aPetY",
+          "name": "Don",
+          "url": "https://www.polybuzz.ai/character/profile/don-aPetY?pre_source=1",
+          "messages": 22,
+          "collectors": 1
+        }
+      ]
     }
   ],
-  "generated_at": "2026-12-07T21:46:11.916Z"
+  "generated_at": "2026-12-08T06:06:05.934Z"
 }
