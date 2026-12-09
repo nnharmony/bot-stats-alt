@@ -3088,7 +3088,10 @@ body.dashboard-shell .stale{color:#c4aecb !important}
       <button id="siteUnlockButton" type="button">unlock</button>
     </div>
 
-    <div id="siteGateStatus"></div>
+    <label class="site-remember" style="display:flex;align-items:center;gap:7px;margin:10px 0;font-size:13px">
+      <input id="siteRememberAlt" type="checkbox" checked> keep me signed in on this device
+    </label>
+    <div id="siteGateStatus" role="status"></div>
   </div>
 </div>
 
@@ -8754,6 +8757,49 @@ function clearEventForm(){
 }
 
 
+const ALT_TAB_SESSION='pb-alt:active-tab:v1';
+const ALT_REMEMBER_MS=7*24*60*60*1000;
+const ALT_AUTH_CONTEXT=new TextEncoder().encode('polybuzz-alt-tracker:v1');
+function altTabSession(method,value){
+  try{return sessionStorage[method](ALT_TAB_SESSION,value)}catch(_){return null}
+}
+function altDurableSession(mode,operation){
+  if(!globalThis.indexedDB) return Promise.reject(new Error('browser storage unavailable'));
+  return new Promise((resolve,reject)=>{
+    const req=indexedDB.open('pb-alt-sign-in-v1',1);
+    req.onupgradeneeded=()=>req.result.createObjectStore('session');
+    req.onerror=()=>reject(req.error);
+    req.onblocked=()=>reject(new Error('browser storage unavailable'));
+    req.onsuccess=()=>{
+      const db=req.result;
+      try{
+        const tx=db.transaction('session',mode);
+        const result=operation(tx.objectStore('session'));
+        tx.oncomplete=()=>{db.close();resolve(result.result)};
+        tx.onabort=tx.onerror=()=>{db.close();reject(tx.error||result.error)};
+      }catch(error){db.close();reject(error)}
+    };
+  });
+}
+function altForgetSession(){
+  return altDurableSession('readwrite',store=>store.delete('alt'));
+}
+async function altRememberSession(password){
+  const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:ALT_AUTH_CONTEXT},key,new TextEncoder().encode(password));
+  return altDurableSession('readwrite',store=>store.put({key,iv,cipher,expires:Date.now()+ALT_REMEMBER_MS},'alt'));
+}
+async function altReadSession(){
+  const item=await altDurableSession('readonly',store=>store.get('alt'));
+  if(!item)return '';
+  if(!Number.isFinite(item.expires)||item.expires<=Date.now()){await altForgetSession();return ''}
+  try{
+    const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:item.iv,additionalData:ALT_AUTH_CONTEXT},item.key,item.cipher);
+    return new TextDecoder().decode(clear);
+  }catch(_){await altForgetSession();return ''}
+}
+
 async function unlockEvents(){
   const password=
     document.querySelector('#eventsPassword')
@@ -8775,10 +8821,7 @@ async function unlockEvents(){
       {method:'POST'}
     );
 
-    sessionStorage.setItem(
-      'eventsKey',
-      password
-    );
+    altTabSession('setItem',password);
 
     document.querySelector('#eventsPassword')
       .value='';
@@ -8792,9 +8835,7 @@ async function unlockEvents(){
 
   }catch(error){
     eventsState.key='';
-    sessionStorage.removeItem(
-      'eventsKey'
-    );
+    altTabSession('removeItem');
 
     setEventAuthUI(
       false,
@@ -8805,13 +8846,12 @@ async function unlockEvents(){
 
 
 function lockEvents(){
+  void altForgetSession().catch(()=>{});
   eventsState.key='';
   eventsState.events=[];
   eventsState.editingId=null;
 
-  sessionStorage.removeItem(
-    'eventsKey'
-  );
+  altTabSession('removeItem');
 
   setEventAuthUI(
     false,
@@ -9008,9 +9048,7 @@ function editEvent(id){
 
 async function restoreEventSession(){
   const saved=
-    sessionStorage.getItem(
-      'eventsKey'
-    );
+    altTabSession('getItem');
 
   if(!saved){
     setEventAuthUI(false,'locked');
@@ -9034,9 +9072,7 @@ async function restoreEventSession(){
 
   }catch{
     eventsState.key='';
-    sessionStorage.removeItem(
-      'eventsKey'
-    );
+    altTabSession('removeItem');
 
     setEventAuthUI(
       false,
@@ -9203,97 +9239,95 @@ function initEventsTracker(){
 }
 
 
-async function siteUnlock(){
-  const password=
-    document.querySelector('#sitePassword').value;
-
-  const status=
-    document.querySelector('#siteGateStatus');
-
+let siteAuthBusy=false;
+async function siteUnlock(restoredPassword=''){
+  if(siteAuthBusy||!document.querySelector('#app').hidden) return;
+  const input=document.querySelector('#sitePassword');
+  const fromSaved=typeof restoredPassword==='string' && restoredPassword!=='';
+  const password=fromSaved ? restoredPassword : input.value;
+  const status=document.querySelector('#siteGateStatus');
   if(!password){
     status.textContent='enter password';
     status.className='error';
     return;
   }
-
-  status.textContent='unlocking…';
+  siteAuthBusy=true;
+  const button=document.querySelector('#siteUnlockButton');
+  button.disabled=true;
+  status.textContent=fromSaved?'restoring sign-in…':'unlocking…';
   status.className='';
-
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),12000);
   try{
-    const response=
-      await fetch(
-        EVENTS_API+'/unlock',
-        {
-          method:'POST',
-          headers:{
-            'x-events-key':password,
-            'x-events-profile':EVENTS_PROFILE
-          },
-          cache:'no-store'
-        }
-      );
-
-    const data=
-      await response.json();
-
+    const response=await fetch(EVENTS_API+'/unlock',{
+      method:'POST',
+      headers:{'x-events-key':password,'x-events-profile':EVENTS_PROFILE},
+      cache:'no-store',
+      signal:controller.signal
+    });
     if(!response.ok){
-      throw new Error(
-        data.error || 'wrong password'
-      );
+      const data=await response.json().catch(()=>({}));
+      if(response.status===401||response.status===403||/wrong password/i.test(data.error||'')){
+        altTabSession('removeItem');
+        if(fromSaved)await altForgetSession().catch(()=>{});
+      }
+      throw new Error(data.error||'could not sign in');
     }
-
+    const data=await response.json();
+    if(data.error)throw new Error(data.error);
+    altTabSession('setItem',password);
+    if(!fromSaved){
+      const keep=document.querySelector('#siteRememberAlt').checked;
+      if(keep)await altRememberSession(password).catch(()=>{});
+      else await altForgetSession().catch(()=>{});
+    }
     eventsState.key=password;
     eventsState.unlocked=true;
-
-    sessionStorage.setItem(
-      'eventsKey',
-      password
-    );
-
+    input.value='';
     document.querySelector('#siteGate').hidden=true;
     document.querySelector('#app').hidden=false;
-
     setEventAuthUI(true,'unlocked');
-
-    await loadStatsData();
-
   }catch(error){
-    eventsState.key='';
-    eventsState.unlocked=false;
-
-    sessionStorage.removeItem('eventsKey');
-
-    status.textContent=
-      (error.message || 'unlock failed').toLowerCase();
-
+    status.textContent=(error.message||'could not sign in').toLowerCase();
     status.className='error';
+    return;
+  }finally{
+    clearTimeout(timeout);
+    button.disabled=false;
+    siteAuthBusy=false;
   }
+  await loadStatsData().catch(error=>console.error('Could not load tracker data',error));
 }
-
 
 async function restoreSiteSession(){
-  const saved=
-    sessionStorage.getItem('eventsKey');
-
-  if(!saved){
-    return;
-  }
-
-  document.querySelector('#sitePassword').value=saved;
-  await siteUnlock();
+  const saved=altTabSession('getItem') || await altReadSession().catch(()=>'');
+  if(saved)await siteUnlock(saved);
 }
 
-
-function siteLock(){
+async function siteLock(){
+  const button=document.querySelector('#siteLockButton');
+  button.disabled=true;
   eventsState.key='';
   eventsState.unlocked=false;
   eventsState.events=[];
-
-  sessionStorage.removeItem('eventsKey');
-
+  altTabSession('removeItem');
+  try{
+    await altForgetSession();
+  }catch(_){
+    // If storage was blocked, stay locked rather than reopening on reload.
+    document.querySelector('#app').hidden=true;
+    document.querySelector('#siteGate').hidden=false;
+    document.querySelector('#siteGateStatus').textContent='locked · clear site data if sign-in returns';
+    button.disabled=false;
+    return;
+  }
   location.reload();
 }
 
+window.addEventListener('online',()=>{if(document.querySelector('#app').hidden)void restoreSiteSession()});
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden && document.querySelector('#app').hidden && !document.querySelector('#sitePassword').value)void restoreSiteSession();
+});
 
 document.querySelector('#siteUnlockButton')
   .addEventListener(
