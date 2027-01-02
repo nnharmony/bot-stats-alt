@@ -1,0 +1,46 @@
+name: ALT interval check (20 seconds)
+on:
+  push:
+    branches:
+      - test/alt-20s-20270102
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run existing ALT collector once in isolated directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_dir="$(mktemp -d)"
+          cp bots.json tracker.mjs "$test_dir/"
+          cd "$test_dir"
+          node --input-type=module <<'JS'
+          import fs from 'node:fs/promises';
+          const path = 'tracker.mjs';
+          let code = await fs.readFile(path, 'utf8');
+          if (!code.includes('setTimeout(resolve, 30000)')) throw Error('Expected 30-second delay not found');
+          code = code.replace('setTimeout(resolve, 30000)', 'setTimeout(resolve, 20000)');
+          // End the test if the service explicitly denies access or rate limits us.
+          code = code.replace('const previous = [...(history.snapshots || [])]', 'if (/^(401|403|429)\\b/.test(error.message || "")) { console.error("Test stopped: " + error.message); process.exit(2); }\n    const previous = [...(history.snapshots || [])]');
+          await fs.writeFile(path, code);
+          JS
+          echo "One test, three public character pages, 20-second delay, no retries or publication."
+          node tracker.mjs
+          node --input-type=module <<'JS'
+          import fs from 'node:fs/promises';
+          const history = JSON.parse(await fs.readFile('data/history.json', 'utf8'));
+          const records = history.snapshots.at(-1).bots;
+          const fresh = records.filter(r => !r.stale && Number.isFinite(r.messages) && Number.isFinite(r.collectors));
+          console.log('FRESH ' + fresh.length + '/' + records.length);
+          for (const r of records) console.log(r.name + ': ' + (r.stale ? 'FAILED ' + r.error : r.messages + ' messages / ' + r.collectors + ' collectors'));
+          if (records.length !== 3 || fresh.length !== 3) process.exitCode = 1;
+          JS
